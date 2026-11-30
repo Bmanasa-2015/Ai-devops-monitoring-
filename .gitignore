@@ -3,3 +3,7 @@ __pycache__/
 .venv/
 venv/
 .env
+# Local backup files
+*.backup
+*.backup-*
+*.rollback-backup

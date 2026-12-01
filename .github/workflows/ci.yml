@@ -1,4 +1,4 @@
-﻿name: AI DevOps Monitoring CI
+name: AI DevOps Monitoring CI/CD
 
 on:
   push:
@@ -8,6 +8,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ai-devops-monitoring-production
+  cancel-in-progress: false
 
 jobs:
   test:
@@ -43,5 +47,151 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@v4
 
-      - name: Build Docker image
+      - name: Build Docker Image
         run: docker build -t ai-devops-monitoring:${{ github.sha }} .
+
+  deploy:
+    name: Deploy to EC2 through AWS SSM
+    needs: [test, docker-build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Configure AWS credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Verify AWS identity
+        env:
+          INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+        run: |
+          set -euo pipefail
+          test -n "$INSTANCE_ID"
+          aws sts get-caller-identity
+
+      - name: Deploy exact commit through SSM
+        env:
+          INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+          TARGET_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > /tmp/deploy.sh <<'SSM_SCRIPT'
+          set -eu
+
+          APP_DIR="/home/ec2-user/Ai-devops-monitoring-"
+          SERVICE="ai-devops-monitoring"
+          TARGET_SHA="__TARGET_SHA__"
+
+          PREVIOUS_SHA=$(sudo -u ec2-user git -C "$APP_DIR" rev-parse HEAD)
+
+          rollback() {
+            echo "Deployment failed. Rolling back to $PREVIOUS_SHA"
+            sudo -u ec2-user git -C "$APP_DIR" reset --hard "$PREVIOUS_SHA" || true
+            sudo -u ec2-user "$APP_DIR/venv/bin/pip" install --disable-pip-version-check -r "$APP_DIR/app/requirements.txt" || true
+            systemctl restart "$SERVICE" || true
+          }
+
+          if [ -n "$(sudo -u ec2-user git -C "$APP_DIR" status --porcelain)" ]; then
+            echo "ERROR: EC2 repository has local changes. Refusing deployment."
+            exit 1
+          fi
+
+          if ! sudo -u ec2-user git -C "$APP_DIR" fetch origin main; then
+            echo "ERROR: Git fetch failed."
+            exit 1
+          fi
+
+          if ! sudo -u ec2-user git -C "$APP_DIR" cat-file -e "${TARGET_SHA}^{commit}"; then
+            echo "ERROR: Target commit is unavailable."
+            exit 1
+          fi
+
+          if ! sudo -u ec2-user git -C "$APP_DIR" reset --hard "$TARGET_SHA"; then
+            rollback
+            exit 1
+          fi
+
+          if ! sudo -u ec2-user "$APP_DIR/venv/bin/pip" install --disable-pip-version-check -r "$APP_DIR/app/requirements.txt"; then
+            rollback
+            exit 1
+          fi
+
+          if ! systemctl restart "$SERVICE"; then
+            rollback
+            exit 1
+          fi
+
+          HEALTHY=0
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:5000/health >/dev/null; then
+              HEALTHY=1
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$HEALTHY" -ne 1 ]; then
+            echo "ERROR: Health check failed."
+            rollback
+            exit 1
+          fi
+
+          echo "Deployment successful: $TARGET_SHA"
+          SSM_SCRIPT
+
+          sed -i "s/__TARGET_SHA__/$TARGET_SHA/g" /tmp/deploy.sh
+
+          PARAMETERS=$(jq -n --rawfile command /tmp/deploy.sh '{commands: [$command]}')
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "AI DevOps Monitoring deployment $TARGET_SHA" \
+            --timeout-seconds 600 \
+            --parameters "$PARAMETERS" \
+            --query 'Command.CommandId' \
+            --output text)
+
+          echo "SSM Command ID: $COMMAND_ID"
+
+          for attempt in $(seq 1 120); do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$INSTANCE_ID" \
+              --query 'Status' \
+              --output text 2>/dev/null || true)
+
+            case "$STATUS" in
+              Success)
+                aws ssm get-command-invocation \
+                  --command-id "$COMMAND_ID" \
+                  --instance-id "$INSTANCE_ID" \
+                  --query 'StandardOutputContent' \
+                  --output text
+                exit 0
+                ;;
+              Failed|TimedOut|Cancelled|Cancelling)
+                aws ssm get-command-invocation \
+                  --command-id "$COMMAND_ID" \
+                  --instance-id "$INSTANCE_ID" \
+                  --output json || true
+                exit 1
+                ;;
+              *)
+                echo "Deployment status: $STATUS"
+                sleep 5
+                ;;
+            esac
+          done
+
+          echo "ERROR: Timed out waiting for deployment."
+          exit 1
